@@ -28,7 +28,7 @@ CACHED_QUESTIONS_LOCK = threading.Lock()
 # This represents the client link for the Google cloud vision API.
 visionClient = vision.ImageAnnotatorClient()
 
-MODEL_NAME = "gemini-3.8-flash"
+MODEL_NAME = "gemini-3.5-flash-lite"
 
 # Set GOOGLE_GENAI_USE_VERTEXAI=true to talk to Vertex AI (using the service
 # account in GOOGLE_APPLICATION_CREDENTIALS) instead of the Gemini API key.
