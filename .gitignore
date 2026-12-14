@@ -20,6 +20,7 @@ Backend/Data
 *.sqlite3
 /Baceknd/db/*.db
 ssh/*
+fix.pdf
 
 # Generated flashcard caches
 Backend/card_decks/

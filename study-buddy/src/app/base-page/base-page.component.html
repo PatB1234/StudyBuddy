@@ -1,6 +1,7 @@
 <div class="loading-overlay" *ngIf="isLoading">
     <div class="loader"></div>
     <p class="loader-text">{{loadingMessage}}</p>
+    <p class="loader-hint" *ngIf="loadingHint" role="status" aria-live="polite">{{loadingHint}}</p>
 </div>
 <mat-toolbar class="mat-header">
 

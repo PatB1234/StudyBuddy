@@ -60,6 +60,7 @@ export class BasePageComponent implements OnInit {
 
     isLoading = false;
     loadingMessage = '';
+    loadingHint = '';
     isHandset = false;
 
     tree: NoteNode[] = [];
@@ -77,6 +78,7 @@ export class BasePageComponent implements OnInit {
     ngOnInit(): void {
         this.loadingService.isLoading$.pipe(takeUntilDestroyed(this.destroyRef)).subscribe(v => this.isLoading = v);
         this.loadingService.message$.pipe(takeUntilDestroyed(this.destroyRef)).subscribe(v => this.loadingMessage = v);
+        this.loadingService.hint$.pipe(takeUntilDestroyed(this.destroyRef)).subscribe(v => this.loadingHint = v);
 
         // Phones get a drawer that slides over the page
         this.breakpoints.observe('(max-width: 767px)')

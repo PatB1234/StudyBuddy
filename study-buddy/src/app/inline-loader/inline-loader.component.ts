@@ -5,6 +5,7 @@ import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { interval, of } from 'rxjs';
 import { catchError, switchMap } from 'rxjs/operators';
 import { AppComponent } from '../app.component';
+import { STILL_WORKING_INTERVAL_MS, stillWorkingMessage } from '../still-working';
 import { MatButtonModule } from '@angular/material/button';
 import { MatProgressBarModule } from '@angular/material/progress-bar';
 
@@ -19,6 +20,9 @@ import { MatProgressBarModule } from '@angular/material/progress-bar';
                 <span class="loader-text">{{ message }}</span>
                 <button mat-button type="button" (click)="cancel.emit()">Cancel</button>
             </div>
+            @if (hint) {
+            <p class="loader-hint">{{ hint }}</p>
+            }
             @if (retrying) {
             <p class="loader-retry">The AI is busy, so we are trying again. This can take a little longer.</p>
             }
@@ -43,6 +47,11 @@ import { MatProgressBarModule } from '@angular/material/progress-bar';
             font-weight: 500;
             color: var(--color-text);
         }
+        .loader-hint {
+            margin: 0 0 8px;
+            font-size: 0.9em;
+            color: var(--color-text);
+        }
         .loader-retry {
             margin: 0 0 8px;
             font-size: 0.9em;
@@ -57,6 +66,7 @@ export class InlineLoaderComponent implements OnInit {
     @Output() cancel = new EventEmitter<void>();
 
     retrying = false;
+    hint = '';
     private http = inject(HttpClient);
     private destroyRef = inject(DestroyRef);
     private platformId = inject(PLATFORM_ID);
@@ -72,5 +82,8 @@ export class InlineLoaderComponent implements OnInit {
                 .pipe(catchError(() => of({ retrying: false })))),
             takeUntilDestroyed(this.destroyRef)
         ).subscribe(status => this.retrying = !!status?.retrying);
+
+        interval(STILL_WORKING_INTERVAL_MS).pipe(takeUntilDestroyed(this.destroyRef))
+            .subscribe(tick => this.hint = stillWorkingMessage(tick + 1));
     }
 }

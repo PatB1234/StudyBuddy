@@ -35,6 +35,9 @@ server {
         proxy_set_header Connection 'upgrade';
         proxy_set_header Host $host;
         proxy_cache_bypass $http_upgrade;
+        # Busy AI calls and upload queues can run past nginx's default 60s
+        proxy_read_timeout 180s;
+        proxy_send_timeout 180s;
 }
 }
      
