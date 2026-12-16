@@ -23,8 +23,10 @@ server {
 
     index index.html;
 
+    # Pages are rechecked on every visit, so a stored copy can't ask for scripts a newer deploy deleted
     location / {
         try_files $uri $uri/ /index.html;
+        add_header Cache-Control "no-cache" always;
     }
 
   location /api/ {
