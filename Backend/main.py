@@ -39,8 +39,8 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(lifespan=lifespan)
 
-# Serialises note-ID allocation so concurrent uploads can't collide
-UPLOAD_LOCK = anyio.Lock()
+# Several uploads run at once, so a stuck one can't hold up the whole class
+UPLOAD_SLOTS = anyio.CapacityLimiter(5)
 MAX_PROGRESS_CARDS = 500
 MAX_CARD_FRONT_LENGTH = 2000
 
@@ -311,11 +311,32 @@ async def post_add_notes(
     if not token_res:
 
         return JSONResponse(status_code=401, content={"message": TOKEN_MESSAGE})
-    is_handwritten = int(handwritten)
+    _, email, uid = token_res
+    if not db.account_exists(email, uid):
+
+        return JSONResponse(status_code=401, content={"message": TOKEN_MESSAGE})
+    try:
+        is_handwritten = int(handwritten)
+    except ValueError:
+
+        return JSONResponse(
+            status_code=400, content={"message": "handwritten must be 0 or 1"})
 
     def write_upload(dest_path: str) -> None:
         with open(dest_path, "wb") as buff:
             shutil.copyfileobj(file.file, buff)
+
+    def save_note(note_id: int) -> bool:
+        # The account may have been deleted while the file was processed
+        if not db.account_exists(email, uid):
+
+            _remove_file(os.path.join("Data", f"{note_id}.pdf"))
+            return False
+        db.add_notes(
+            request.headers.get("token"), title, note_id, section_name)
+        # Built now so the deck is ready when flashcards are opened
+        background_tasks.add_task(funcs.prebuild_deck, note_id)
+        return True
 
     # Match on the real extension rather than a substring of the name: the
     # old check treated "notes.pdf.txt" as a PDF, rejected "NOTES.PDF"
@@ -323,11 +344,11 @@ async def post_add_notes(
     extension = os.path.splitext(file.filename)[1].lower()
     title = os.path.splitext(file.filename)[0]
 
-    async with UPLOAD_LOCK:
+    async with UPLOAD_SLOTS:
 
         if extension == ".pdf":
 
-            file_id = db.get_last_note_id() + 1
+            file_id = db.next_note_id()
             file_path = os.path.join("Data", str(file_id) + ".pdf")
             await anyio.to_thread.run_sync(write_upload, file_path)
 
@@ -352,14 +373,10 @@ async def post_add_notes(
 
             if problem is None:
 
-                db.add_notes(
-                    request.headers.get("token"),
-                    title,
-                    file_id,
-                    section_name,
-                )
-                # Built now so the deck is ready when flashcards are opened
-                background_tasks.add_task(funcs.prebuild_deck, file_id)
+                if not save_note(file_id):
+
+                    return JSONResponse(
+                        status_code=401, content={"message": TOKEN_MESSAGE})
                 return {"message": UPLOAD_SUCCSESFUL + res}
 
             if os.path.exists(file_path):
@@ -376,7 +393,7 @@ async def post_add_notes(
         # Images are always processed as handwritten notes.
         if extension in (".png", ".jpg", ".jpeg"):
 
-            file_id = db.get_last_note_id() + 1
+            file_id = db.next_note_id()
             file_path = os.path.join("Data", str(file_id) + extension)
 
             await anyio.to_thread.run_sync(write_upload, file_path)
@@ -391,13 +408,10 @@ async def post_add_notes(
 
                     os.remove(file_path)
                 return {"message": res}
-            db.add_notes(
-                request.headers.get("token"),
-                title,
-                file_id,
-                section_name,
-            )
-            background_tasks.add_task(funcs.prebuild_deck, file_id)
+            if not save_note(file_id):
+
+                return JSONResponse(
+                    status_code=401, content={"message": TOKEN_MESSAGE})
             return {"message": UPLOAD_SUCCSESFUL + res}
 
         # If they are neither PDF, JPG/JPEG nor PNG, they are rejected

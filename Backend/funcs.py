@@ -9,7 +9,11 @@ import json
 import threading
 import time
 
+import httpx
 from google import genai
+from google.api_core import exceptions as google_exceptions
+from google.api_core import retry as google_retry
+from google.auth import exceptions as google_auth_exceptions
 from google.genai import errors as genai_errors
 from google.genai import types as genai_types
 from google.cloud import vision
@@ -30,6 +34,15 @@ visionClient = vision.ImageAnnotatorClient()
 
 MODEL_NAME = "gemini-3.5-flash-lite"
 
+# Three tries plus the waits between them must end before nginx gives up at 180s
+GEMINI_TIMEOUT_MS = 50_000
+VISION_TIMEOUT_S = 40
+VISION_RETRY = google_retry.Retry(
+    predicate=google_retry.if_exception_type(
+        google_exceptions.DeadlineExceeded, google_exceptions.ServiceUnavailable),
+    timeout=VISION_TIMEOUT_S,
+)
+
 # Set GOOGLE_GENAI_USE_VERTEXAI=true to talk to Vertex AI (using the service
 # account in GOOGLE_APPLICATION_CREDENTIALS) instead of the Gemini API key.
 USE_VERTEX_AI = True
@@ -46,9 +59,13 @@ if USE_VERTEX_AI:
         vertexai=True,
         project=GOOGLE_CLOUD_PROJECT,
         location=GOOGLE_CLOUD_LOCATION,
+        http_options=genai_types.HttpOptions(timeout=GEMINI_TIMEOUT_MS),
     )
 else:
-    client = genai.Client(api_key=os.getenv("API_KEY"))
+    client = genai.Client(
+        api_key=os.getenv("API_KEY"),
+        http_options=genai_types.HttpOptions(timeout=GEMINI_TIMEOUT_MS),
+    )
 
 generation_config = genai_types.GenerateContentConfig(
     temperature=0.3,
@@ -64,12 +81,46 @@ extraction_config = generation_config.model_copy(update={
     "thinking_config": genai_types.ThinkingConfig(thinking_budget=0),
 })
 
-MODEL_ERRORS = (classes.GenericException, genai_errors.APIError)
+# Timeouts and dropped connections, to Gemini or to Google's login service
+NETWORK_ERRORS = (httpx.TransportError, google_auth_exceptions.TransportError)
+MODEL_ERRORS = (
+    classes.GenericException, genai_errors.APIError,
+    google_auth_exceptions.GoogleAuthError, *NETWORK_ERRORS,
+)
 
 
 # Rate limits and brief outages usually clear within a few seconds
-RETRYABLE_CODES = (429, 503)
+RETRYABLE_CODES = (429, 500, 502, 503, 504)
 MAX_ATTEMPTS = 3
+# Uploads make several calls in a row, so each gets fewer tries
+UPLOAD_ATTEMPTS = 2
+
+AI_BUSY_MESSAGE = "The AI is busy right now. Please try again in a minute."
+AI_REFUSED_MESSAGE = (
+    "The AI service rejected our credentials. Please let the site owner know."
+)
+AI_BAD_REQUEST_MESSAGE = (
+    "The AI could not use these notes. Please try again, or use a different file."
+)
+
+
+def _error_code(e):
+    return getattr(e, "code", None) or getattr(e, "status_code", None)
+
+
+def student_message(e, context: str) -> str:
+    """What to show a student. The real error goes to the log only."""
+    logging.warning("The %s request failed: %r", context, e)
+    if isinstance(e, classes.GenericException):
+        return str(e)
+    if isinstance(e, genai_errors.APIError):
+        if _error_code(e) in (401, 403):
+            return AI_REFUSED_MESSAGE
+        if _error_code(e) in (400, 413):
+            return AI_BAD_REQUEST_MESSAGE
+    elif not isinstance(e, NETWORK_ERRORS):
+        return AI_REFUSED_MESSAGE
+    return AI_BUSY_MESSAGE
 
 
 # Notes with a model call on a retry, so the app can tell the student
@@ -91,24 +142,18 @@ def is_retrying(note_id) -> bool:
         return str(note_id) in _RETRYING
 
 
-def generate(contents, context: str, config=generation_config, note_id=None):
+def _with_retries(call, context: str, note_id=None, attempts=MAX_ATTEMPTS):
     marked = False
     try:
-        for attempt in range(MAX_ATTEMPTS):
+        for attempt in range(attempts):
             try:
-                response = client.models.generate_content(
-                    model=MODEL_NAME,
-                    contents=contents,
-                    config=config,
-                )
-                break
-            except genai_errors.APIError as e:
-                code = getattr(e, "code", None) or getattr(
-                    e, "status_code", None)
-                if code not in RETRYABLE_CODES or attempt == MAX_ATTEMPTS - 1:
+                return call()
+            except (genai_errors.APIError, *NETWORK_ERRORS) as e:
+                retryable = (isinstance(e, NETWORK_ERRORS)
+                             or _error_code(e) in RETRYABLE_CODES)
+                if not retryable or attempt == attempts - 1:
                     raise
-                logging.warning(
-                    "Retrying %s after a %s from the model", context, code)
+                logging.warning("Retrying %s after %r", context, e)
                 if note_id is not None and not marked:
                     _mark_retrying(note_id, 1)
                     marked = True
@@ -117,6 +162,14 @@ def generate(contents, context: str, config=generation_config, note_id=None):
     finally:
         if marked:
             _mark_retrying(note_id, -1)
+
+
+def generate(contents, context: str, config=generation_config, note_id=None,
+             attempts=MAX_ATTEMPTS):
+    response = _with_retries(
+        lambda: client.models.generate_content(
+            model=MODEL_NAME, contents=contents, config=config),
+        context, note_id, attempts)
     return _extract_response_text(response, context)
 
 
@@ -175,6 +228,32 @@ AI_AUTH_MESSAGE = (
     "We could not process this file because the AI service rejected our "
     "credentials. Please let the site owner know."
 )
+PDF_LOCKED_MESSAGE = (
+    "This PDF is password-protected. Please remove the password and try again"
+)
+PDF_UNREADABLE_MESSAGE = (
+    "We could not read this PDF. It may be damaged, so please try a different file"
+)
+# Below these a rejected PDF is damaged rather than too big
+LARGE_PDF_PAGES = 900
+LARGE_PDF_BYTES = 15 * 1024 * 1024
+
+
+def pdf_problem(file_path) -> str:
+    """Say why a PDF was rejected. Only called once something has failed."""
+    with open(file_path, "rb") as f:
+        content = f.read()
+    try:
+        reader = PdfReader(io.BytesIO(content))
+        if reader.is_encrypted:
+            return PDF_LOCKED_MESSAGE
+        pages = len(reader.pages)
+    except Exception:  # pylint: disable=broad-exception-caught
+        # Newer encryption can't be opened here at all, only spotted
+        return PDF_LOCKED_MESSAGE if b"/Encrypt" in content else PDF_UNREADABLE_MESSAGE
+    if pages > LARGE_PDF_PAGES or len(content) > LARGE_PDF_BYTES:
+        return FILE_TOO_LARGE_MESSAGE
+    return PDF_UNREADABLE_MESSAGE
 
 
 def check_token_no(file_path):
@@ -188,21 +267,27 @@ def check_token_no(file_path):
         with open(file_path, "rb") as f:
             file_payload = genai_types.Part.from_bytes(
                 data=f.read(), mime_type="application/pdf")
-        client.models.count_tokens(model=MODEL_NAME, contents=[file_payload])
+        _with_retries(
+            lambda: client.models.count_tokens(
+                model=MODEL_NAME, contents=[file_payload]),
+            "file check", attempts=UPLOAD_ATTEMPTS)
         return None
     except genai_errors.APIError as e:
-        code = getattr(e, "code", None) or getattr(e, "status_code", None)
+        code = _error_code(e)
         logging.warning(
             "count_tokens failed for %s (code=%s): %s", file_path, code, e)
 
-        if code in (400, 413):
+        if code == 413:
 
             return FILE_TOO_LARGE_MESSAGE
+        if code == 400:
+
+            return pdf_problem(file_path)
         if code in (401, 403):
 
             return AI_AUTH_MESSAGE
         return AI_UNAVAILABLE_MESSAGE
-    except (OSError, classes.GenericException):
+    except (OSError, *MODEL_ERRORS):
 
         logging.exception("Could not read uploaded file %s", file_path)
         return AI_UNAVAILABLE_MESSAGE
@@ -253,7 +338,7 @@ def run_prompt(files, prompt, metric=None, note_id=None):  # Base Function
     try:
         reply = generate([files, prompt], "prompt", note_id=note_id)
     except MODEL_ERRORS as e:
-        return str(e)
+        return student_message(e, "prompt")
     if metric:
         stats.record(metric)
     return reply
@@ -283,8 +368,26 @@ def _deck_path(note_id) -> str:
     return os.path.join("card_decks", str(note_id) + ".json")
 
 
+def _usable_cards(deck) -> list:
+    if not isinstance(deck, list):
+        return []
+    return [c for c in deck if isinstance(c, dict) and "Front" in c and "Back" in c]
+
+
+def _failed_deck(reason: str) -> list:
+    return [{"Front": "Unable to generate flashcards right now", "Back": reason}]
+
+
+def _deck_stamp(note_id):
+    """When the note's deck was last written, or None if there isn't one."""
+    try:
+        return os.stat(_deck_path(note_id)).st_mtime_ns
+    except OSError:
+        return None
+
+
 def _read_cached_deck(note_id):
-    """Return the deck saved for this note, or None when there isn't one."""
+    """Return the deck saved for this note, or None when there isn't a usable one."""
     file_path = _deck_path(note_id)
     if not os.path.exists(file_path):
 
@@ -292,7 +395,8 @@ def _read_cached_deck(note_id):
 
     try:
         with open(file_path, "r") as file:
-            return json.load(file)
+            # Decks saved empty by an earlier bad reply are made again
+            return _usable_cards(json.load(file)) or None
     except (OSError, ValueError):
 
         # A truncated or corrupt cache file should just be regenerated.
@@ -307,14 +411,14 @@ def _generate_deck(note_id):
         cards = generate(
             [uploaded_notes, FLASHCARD_PROMPT], "flashcard", note_id=note_id)
     except MODEL_ERRORS as e:
-        return [
-            {
-                "Front": "Unable to generate flashcards right now",
-                "Back": str(e),
-            }
-        ]
+        return _failed_deck(student_message(e, "flashcard"))
 
-    generated_flashcards = data_cleaner(cards, False, True)
+    generated_flashcards = _usable_cards(data_cleaner(cards, False, True))
+    # Not saved, so any older deck survives and the next try starts afresh
+    if not generated_flashcards:
+
+        logging.warning("Unusable flashcard reply for note %s", note_id)
+        return _failed_deck("The AI's reply was incomplete. Please try again.")
 
     # The note was deleted or replaced meanwhile, so the deck must not be kept
     if _notes_stamp(note_id) != stamp:
@@ -324,10 +428,11 @@ def _generate_deck(note_id):
     os.makedirs("card_decks", exist_ok=True)
     with open(_deck_path(note_id), "w") as f:
         f.write(json.dumps(generated_flashcards, indent=4))
+    # The old cards are gone, so their progress is meaningless
+    delete_progress(note_id)
 
     stats.record("flashcard_decks_made")
-    if isinstance(generated_flashcards, list):
-        stats.record("flashcards_made", len(generated_flashcards))
+    stats.record("flashcards_made", len(generated_flashcards))
 
     return generated_flashcards
 
@@ -366,9 +471,15 @@ def regenerate_flashcards(note_id):
 
         return NO_NOTES_SELECTED_DECK
 
+    stamp = _deck_stamp(note_id)
     with _note_lock("deck", note_id):
-        # The old cards are gone, so their progress is meaningless
-        delete_progress(note_id)
+        # Repeat clicks share the deck that was made while they waited
+        if _deck_stamp(note_id) != stamp:
+
+            cached = _read_cached_deck(note_id)
+            if cached is not None:
+
+                return cached
         return _generate_deck(note_id)
 
 
@@ -473,6 +584,7 @@ def _refill_questions(note_id):
     # The Gemini call happens outside the lock so that concurrent requests
     # for *different* notes aren't serialised behind a single network call.
     uploaded_notes = upload_notes(note_id)
+    stamp = _notes_stamp(note_id)
     try:
         res = generate(
             [
@@ -493,6 +605,9 @@ def _refill_questions(note_id):
         if not res:
             return "Error generating questions, please try again in a few minutes"
         stats.record("questions_generated", len(res))
+        # The note was deleted meanwhile, so its questions must not be kept
+        if _notes_stamp(note_id) != stamp:
+            return res[0]
         with CACHED_QUESTIONS_LOCK:
             cached = _cached_questions_for(note_id)
             cached[:] = res
@@ -515,7 +630,7 @@ def check_question(question, answer, note_id):  # Done
             note_id=note_id,
         )
     except MODEL_ERRORS as e:
-        return str(e)
+        return student_message(e, "answer check")
     stats.record("questions_answered")
     return reply
 
@@ -641,7 +756,8 @@ def dominant_language(text):
 def read_handwriting(content, mime_type):
     if mime_type != "application/pdf":
         res = visionClient.document_text_detection(
-            image=vision.Image(content=content))
+            image=vision.Image(content=content),
+            retry=VISION_RETRY, timeout=VISION_TIMEOUT_S)
         if res.error.message:
             raise RuntimeError(f"Error from Vision API: {res.error.message}")
         return res.full_text_annotation.text
@@ -657,7 +773,8 @@ def read_handwriting(content, mime_type):
                 type_=vision.Feature.Type.DOCUMENT_TEXT_DETECTION)],
             pages=list(range(first, min(first + 5, page_count + 1))),
         )
-        response = visionClient.batch_annotate_files(requests=[request])
+        response = visionClient.batch_annotate_files(
+            requests=[request], retry=VISION_RETRY, timeout=VISION_TIMEOUT_S)
         for page in response.responses[0].responses:
             if page.error.message:
                 raise RuntimeError(
@@ -667,27 +784,26 @@ def read_handwriting(content, mime_type):
 
 
 def translate_to_english(text):
-    response = client.models.generate_content(
-        model=MODEL_NAME,
-        contents=f"Translate to English. Output only the translation.\n\n{text}",
-        config=translation_config,
+    return generate(
+        f"Translate to English. Output only the translation.\n\n{text}",
+        "translate_to_english",
+        translation_config,
+        attempts=UPLOAD_ATTEMPTS,
     )
-    return _extract_response_text(response, "translate_to_english")
 
 
 def translate_handwriting_file(content, mime_type):
     """Have Gemini read handwriting Vision cannot, returning (language, English text)."""
-    response = client.models.generate_content(
-        model=MODEL_NAME,
-        contents=[
+    reply = json.loads(generate(
+        [
             genai_types.Part.from_bytes(data=content, mime_type=mime_type),
             "Give the handwriting's language, and its full English translation "
             "(the text itself if already English). Leave english empty if there is no text.",
         ],
-        config=handwriting_config,
-    )
-    reply = json.loads(_extract_response_text(
-        response, "translate_handwriting_file"))
+        "translate_handwriting_file",
+        handwriting_config,
+        attempts=UPLOAD_ATTEMPTS,
+    ))
     return reply["language"].strip(), reply["english"].strip()
 
 
@@ -696,6 +812,12 @@ def translation_note(language):
         f"Note: These notes were handwritten in {language} "
         "and have been translated into English.\n\n"
     )
+
+
+def _unreadable_upload(file_path) -> str:
+    if file_path.endswith(".pdf") and os.path.exists(file_path):
+        return pdf_problem(file_path)
+    return "We could not read this photo. Please try again with a different one"
 
 
 def convert_handwritten_to_pdf(file_path, file_id):
@@ -734,8 +856,12 @@ def convert_handwritten_to_pdf(file_path, file_id):
         return HANDWRITING_CONVERTED_MESSAGE
     except FileNotFoundError:
         return "Could not find the uploaded image file"
-    except RuntimeError as e:
-        return str(e)
-    except Exception as e:
-        print(f"[convert_handwritten_to_pdf] Unexpected error: {e}")
-        return "Could not convert handwritten notes to text"
+    except (RuntimeError, google_exceptions.InvalidArgument):
+        logging.exception("Google could not open %s", file_path)
+        return _unreadable_upload(file_path)
+    except (google_exceptions.GoogleAPIError, *MODEL_ERRORS) as e:
+        logging.warning("Could not read handwriting in %s: %r", file_path, e)
+        return AI_UNAVAILABLE_MESSAGE
+    except Exception:  # pylint: disable=broad-exception-caught
+        logging.exception("Could not convert %s", file_path)
+        return _unreadable_upload(file_path)

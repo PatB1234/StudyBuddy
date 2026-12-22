@@ -614,6 +614,33 @@ def get_last_note_id():
     return -1
 
 
+# Highest fileID handed out since the server started
+_last_issued_id = -1  # pylint: disable=invalid-name
+
+
+# Never repeats an ID, as work still running for a deleted note would land
+# in whichever note took its number. Leftover files count for the same reason.
+def next_note_id():
+
+    global _last_issued_id  # pylint: disable=global-statement
+    used = [_last_issued_id, get_last_note_id()]
+    for folder in ("Data", "card_decks", "progress"):
+
+        if os.path.isdir(folder):
+
+            stems = (name.split(".")[0] for name in os.listdir(folder))
+            used += [int(stem) for stem in stems if stem.isdecimal()]
+    _last_issued_id = max(used) + 1
+    return _last_issued_id
+
+
+# A token outlives its account, so uploads check the account is still there
+def account_exists(email: str, uid: int) -> bool:
+
+    return bool(cursor_func_with_values(
+        "SELECT 1 FROM STUDENTS WHERE email=? AND id=?", (email, uid), True))
+
+
 # Get all the notes in an acceptable tree fashion for a specific user
 def get_all_notes_tree(owner_email: str):
     sections = get_notes_by_email(owner_email)  # Fetch notes by email

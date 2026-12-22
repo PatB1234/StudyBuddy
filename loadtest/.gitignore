@@ -1,0 +1,6 @@
+.venv/
+.browsers/
+results/
+files/
+__pycache__/
+STOP

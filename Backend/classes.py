@@ -1,4 +1,18 @@
-from pydantic import BaseModel
+from typing import Annotated
+
+from pydantic import AfterValidator, BaseModel
+
+
+# bcrypt can't hash a password containing a NUL character
+def _no_nul(value: str) -> str:
+
+    if "\0" in value:
+
+        raise ValueError("Passwords can't contain a NUL character")
+    return value
+
+
+Password = Annotated[str, AfterValidator(_no_nul)]
 
 
 class PostCustomPromptModel(BaseModel):
@@ -16,13 +30,13 @@ class PostStudentModel(BaseModel):
 
     name: str
     email: str
-    password: str
+    password: Password
 
 
 class PostLoginCheckStudentModel(BaseModel):
     name: str
     email: str
-    password: str
+    password: Password
 
 
 class EditUserModel(BaseModel):
@@ -31,8 +45,8 @@ class EditUserModel(BaseModel):
     # Accepted for backwards compatibility with the existing client, but
     # ignored: the server edits whichever account the token identifies.
     email: str = ""
-    oldPassword: str
-    newPassword: str = ""
+    oldPassword: Password
+    newPassword: Password = ""
 
 
 class Notes(BaseModel):
