@@ -8,6 +8,7 @@ import re
 import json
 import threading
 import time
+import unicodedata
 
 import httpx
 from google import genai
@@ -18,7 +19,7 @@ from google.genai import errors as genai_errors
 from google.genai import types as genai_types
 from google.cloud import vision
 from dotenv import load_dotenv
-from fpdf import FPDF
+from fpdf import FPDF, set_global
 from PyPDF2 import PdfReader
 import classes
 import stats
@@ -79,6 +80,23 @@ generation_config = genai_types.GenerateContentConfig(
 # thinking step makes them faster. Decks keep it, as accuracy matters more.
 extraction_config = generation_config.model_copy(update={
     "thinking_config": genai_types.ThinkingConfig(thinking_budget=0),
+})
+
+# A set reply shape, as one badly quoted card used to lose the whole deck
+deck_config = generation_config.model_copy(update={
+    "response_mime_type": "application/json",
+    "response_schema": {
+        "type": "ARRAY",
+        "items": {
+            "type": "OBJECT",
+            "properties": {"Front": {"type": "STRING"}, "Back": {"type": "STRING"}},
+            "required": ["Front", "Back"],
+        },
+    },
+})
+questions_config = extraction_config.model_copy(update={
+    "response_mime_type": "application/json",
+    "response_schema": {"type": "ARRAY", "items": {"type": "STRING"}},
 })
 
 # Timeouts and dropped connections, to Gemini or to Google's login service
@@ -325,6 +343,16 @@ def data_cleaner(value, remove_new_line: bool, is_json: bool):  # Just cleans th
     return value
 
 
+def parse_list(reply: str) -> list:
+    """Read the list in a model reply, or return an empty one."""
+    try:
+        value = json.loads(reply)
+    except ValueError:
+        # Older style replies, with single quotes or text around the list
+        value = data_cleaner(reply, False, True)
+    return value if isinstance(value, list) else []
+
+
 def upload_notes(note_id: int):
     with open(f"Data/{note_id}.pdf", "rb") as f:
 
@@ -351,15 +379,16 @@ NO_NOTES_SELECTED_DECK = [
     }
 ]
 
+# Cards and questions are shown as plain text, so LaTeX would appear as code
+PLAIN_MATHS = (
+    "Write any maths or chemistry with ordinary symbols, such as x², ½, √, ×, π and H₂O. "
+    "Never use LaTeX, dollar signs around formulas, or markdown."
+)
+
 FLASHCARD_PROMPT = (
     "Make flashcards for the notes given. "
-    + "Make these short flashcards witha back of no more than 20 words."
-    + " Return the data as a  json object without"
-    + " any additional formatting or rich text backticks/identifiers "
-    + "LISTEN TO ME NO BACKTICS OR IDENTIFIERS do not put the json identifier."
-    + " A good example of how you should do it is this: "
-    + "[{'Front': 'I am the front of Card 1', 'Back': 'I am the back of Card 1'}, "
-    + "{'Front': 'I am the front of Card 2', 'Back': 'I am the back of Card 2'}]"
+    "Keep them short, with a back of no more than 20 words. "
+    + PLAIN_MATHS
 )
 
 
@@ -371,7 +400,9 @@ def _deck_path(note_id) -> str:
 def _usable_cards(deck) -> list:
     if not isinstance(deck, list):
         return []
-    return [c for c in deck if isinstance(c, dict) and "Front" in c and "Back" in c]
+    # A bare number on a card would break the exports and saved progress
+    return [{"Front": str(c["Front"]), "Back": str(c["Back"])} for c in deck
+            if isinstance(c, dict) and c.get("Front") is not None and c.get("Back") is not None]
 
 
 def _failed_deck(reason: str) -> list:
@@ -409,11 +440,11 @@ def _generate_deck(note_id):
     stamp = _notes_stamp(note_id)
     try:
         cards = generate(
-            [uploaded_notes, FLASHCARD_PROMPT], "flashcard", note_id=note_id)
+            [uploaded_notes, FLASHCARD_PROMPT], "flashcard", deck_config, note_id)
     except MODEL_ERRORS as e:
         return _failed_deck(student_message(e, "flashcard"))
 
-    generated_flashcards = _usable_cards(data_cleaner(cards, False, True))
+    generated_flashcards = _usable_cards(parse_list(cards))
     # Not saved, so any older deck survives and the next try starts afresh
     if not generated_flashcards:
 
@@ -540,11 +571,29 @@ def summariser(note_id):  # Done
         uploaded_notes, "Summarise the notes", "summaries_made", note_id)
 
 
-def custom_prompt(prompt, note_id):  # Done
+# Enough for "explain that more simply" without making every request long
+MAX_PAST_EXCHANGES = 3
+MAX_PAST_LENGTH = 4000
+
+
+def with_history(prompt, history) -> str:
+    """Put the last few exchanges before a new question, so follow-ups make sense."""
+    if not history:
+        return prompt
+    past = "\n\n".join(
+        f"Student: {question[:MAX_PAST_LENGTH]}\nYou: {answer[:MAX_PAST_LENGTH]}"
+        for question, answer in history[-MAX_PAST_EXCHANGES:])
+    return (
+        f"Our conversation about these notes so far:\n\n{past}\n\n"
+        f"Reply to the student's new message:\n\n{prompt}"
+    )
+
+
+def custom_prompt(prompt, note_id, history=()):  # Done
 
     uploaded_notes = upload_notes(note_id)
-    print(note_id)
-    return run_prompt(uploaded_notes, prompt, "custom_prompts_asked", note_id)
+    return run_prompt(
+        uploaded_notes, with_history(prompt, history), "custom_prompts_asked", note_id)
 
 
 def _cached_questions_for(note_id):
@@ -590,18 +639,14 @@ def _refill_questions(note_id):
             [
                 uploaded_notes,
                 "Generate 10 questions on these notes. "
-                + "Return the data as a python array without any "
-                + "additional formatting or rich text backticks/identifiers. "
-                + "ONLY GIVE THE QUESTIONS AND NO ANSWERS. "
-                + "DONT REPEAT QUESTIONS YOU HVAE ASKED IN THE CURRENT SESSION",
+                + "Only give the questions, not the answers. "
+                + PLAIN_MATHS,
             ],
             "question generation",
-            extraction_config,
+            questions_config,
             note_id,
         )
-        # data_cleaner slices out the first [...] array, so a stray markdown
-        # fence or lead-in sentence around the list doesn't break parsing.
-        res = data_cleaner(res, True, True)
+        res = [q for q in parse_list(res) if isinstance(q, str) and q.strip()]
         if not res:
             return "Error generating questions, please try again in a few minutes"
         stats.record("questions_generated", len(res))
@@ -685,6 +730,13 @@ def return_flashcard_exported_format(note_id, note_type):
 #         return "Could not convert handwritten pdf to text"
 
 
+# Holds the science symbols, Greek and Cyrillic that fpdf's own fonts lack
+NOTES_FONT = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "fonts", "DejaVuSans.ttf")
+# Stops fpdf writing cache files beside the font
+set_global("FPDF_CACHE_MODE", 1)
+
+# Only used if that font can't be loaded.
 # fpdf 1.7.2 writes latin-1 only. That covers Western European accents
 # (cafe, naive, resume survive), but turns typographic punctuation,
 # Greek letters and maths symbols into "?" - exactly what science notes are
@@ -711,6 +763,36 @@ def to_pdf_safe_text(data: str) -> str:
 
         data = data.replace(source, replacement)
     return data.encode("latin-1", errors="replace").decode("latin-1")
+
+
+def to_font_text(data: str, widths) -> str:
+    """Swap out the few characters the notes font can't draw."""
+    text = []
+    for char in unicodedata.normalize("NFC", data).replace("\t", " "):
+        # fpdf crashes above U+FFFF, where emoji and styled maths letters live
+        if ord(char) > 0xFFFF:
+            char = unicodedata.normalize("NFKC", char)
+        drawable = all(c == "\n" or (ord(c) <= 0xFFFF and widths[ord(c)]) for c in char)
+        text.append(char if drawable else "?")
+    return "".join(text)
+
+
+def write_notes_pdf(data: str, path: str) -> None:
+    pdf = FPDF()
+    pdf.add_page()
+    try:
+        pdf.add_font("DejaVu", "", NOTES_FONT, uni=True)
+        pdf.set_font("DejaVu", size=12)
+        pdf.multi_cell(0, 10, txt=to_font_text(data, pdf.current_font["cw"]))
+        pdf.output(path)
+    except Exception:  # pylint: disable=broad-exception-caught
+        # Notes with a few lost symbols beat a failed upload
+        logging.exception("Could not use the notes font")
+        pdf = FPDF()
+        pdf.add_page()
+        pdf.set_font("Arial", size=12)
+        pdf.multi_cell(0, 10, txt=to_pdf_safe_text(data))
+        pdf.output(path)
 
 
 SCRIPT_LETTERS = {
@@ -840,19 +922,13 @@ def convert_handwritten_to_pdf(file_path, file_id):
         elif language == "Hindi":
             data = translation_note(language) + translate_to_english(data)
 
-        # Leftover Arabic or Hindi would print as question marks in the latin-1 PDF
+        # The PDF can't show leftover Arabic or Hindi properly
         if any(p.search(data) for p in SCRIPT_LETTERS.values()):
             return NOT_TRANSLATED_MESSAGE
 
         os.remove(file_path)
-        pdf = FPDF()
-        pdf.add_page()
-        pdf.set_font("Arial", size=12)
-        # Remove special characters to avoid an FPDF Crash
-        safe_data = to_pdf_safe_text(data)
-        pdf.multi_cell(0, 10, txt=safe_data)
         os.makedirs("Data", exist_ok=True)
-        pdf.output(f"Data/{file_id}.pdf")
+        write_notes_pdf(data, f"Data/{file_id}.pdf")
         return HANDWRITING_CONVERTED_MESSAGE
     except FileNotFoundError:
         return "Could not find the uploaded image file"

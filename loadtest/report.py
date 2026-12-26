@@ -2,8 +2,8 @@
 from fpdf import FPDF
 from fpdf.enums import XPos, YPos
 
-FINAL = ("80 real browsers using every feature", "10 min, 2,661 steps", "99% worked, site stayed up")
-VERDICT = "StuddyBuddy can comfortably run a lesson of 30 students. It ran a 20-minute lesson with twice that number without a single failure. With 80 browsers at once the site stayed up, and 99% of steps worked."
+FINAL = ("80 real browsers using every feature", "10 min, 2,661 steps", "99% passed, two checks weak")
+VERDICT = "StuddyBuddy can comfortably run a lesson of 30 students. It ran a 20-minute lesson with twice that number without a single failure. With 80 browsers at once the site stayed up, and 99% of steps passed, though two of the checks were weak."
 
 TESTS = [
     ("30 students clicking at the same instant", "1,281 requests", "No failures"),
@@ -27,11 +27,11 @@ WEAK = [
     "If the connection drops for a moment, a student can be left on a login form, an empty flashcard page or a button that does nothing, with no message. Refreshing fixes it, though a student who was logging in has to do that again.",
     "On slow Wi-Fi the app takes about 20 seconds to open.",
     "A photo of 30 MB or more is refused with a message that blames the photo, not its size. Large uploads can also hold everyone up for a few seconds, 7 at worst.",
-    "If the backend crashes it has to be restarted by hand. It never crashed during testing.",
+    "If the backend crashes it has to be restarted by hand. It never crashed during testing. After any restart, pages already open use a blank placeholder in place of the student's notes, so answers are wrong and card progress is not saved until they refresh and pick their notes again.",
     "Many people logging in at the same moment holds everyone up for 2 to 3 seconds with 30 people, and about 5 with 80.",
     "Asking for a new flashcard deck while deleting that note gives an error. Trying again on another note works.",
 ]
-STOPPED = "This test was run twice. The first run stopped itself after 5 minutes because new pages stopped loading for about a minute. The site recovered without a restart. The cause was not confirmed, but the second run went through the same moment without a problem.\n\nThe second run lasted the full 10 minutes and the site passed all 265 health checks. 26 of 2,661 steps failed. Everything points to the test computer, whose network connection kept switching, and not the site: only Chrome was affected, and separate checks of the site made every few seconds never failed. It did show how the app behaves when a connection drops, which is the first weak spot below."
+STOPPED = "This test was run twice. The first run stopped itself after 5 minutes because new pages stopped loading for about a minute. The site recovered without a restart. The cause was not confirmed, but the second run went through the same moment without a problem.\n\nThe second run lasted the full 10 minutes and the site passed all 265 health checks. 26 of 2,661 steps failed. Everything points to the test computer, whose network connection kept switching, and not the site: only Chrome was affected, and separate checks of the site made every few seconds never failed. It did show how the app behaves when a connection drops, which is the first weak spot below.\n\nTwo checks in this test were weak. The Copy for Quizlet check passed even if nothing was copied, and the practice question check would have accepted an error message as feedback. This test does not prove that those two worked in the browser."
 UNTESTED = "The school's own Wi-Fi, real phones and iPads, more than 80 students, and a real Google outage. The server's processor and memory were not measured directly."
 
 AMBER = (166, 84, 20)

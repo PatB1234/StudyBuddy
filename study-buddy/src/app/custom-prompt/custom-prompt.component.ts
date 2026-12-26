@@ -92,6 +92,7 @@ export class CustomPromptComponent implements OnInit, AfterViewInit {
     conversation: Exchange[] = [];
     loadingMessage = '';
     private pending?: Subscription;
+    private readonly historyLength = 3; // Matches MAX_PAST_EXCHANGES in Backend/funcs.py
 
     // Guards against a second request being fired while one is in flight.
     isSubmitting = false;
@@ -109,7 +110,9 @@ export class CustomPromptComponent implements OnInit, AfterViewInit {
 
         this.isSubmitting = true;
         this.loadingMessage = "Working through your notes...";
-        this.pending = this.http.post(this.URL + "/custom_prompt", { customPrompt: question })
+        // The AI only knows what was said before if we send it
+        const history = this.conversation.slice(-this.historyLength);
+        this.pending = this.http.post(this.URL + "/custom_prompt", { customPrompt: question, history })
             .pipe(finalize(() => {
                 this.isSubmitting = false;
                 this.loadingMessage = '';

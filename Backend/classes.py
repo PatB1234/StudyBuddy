@@ -15,9 +15,17 @@ def _no_nul(value: str) -> str:
 Password = Annotated[str, AfterValidator(_no_nul)]
 
 
+class PastExchange(BaseModel):
+
+    question: str
+    answer: str
+
+
 class PostCustomPromptModel(BaseModel):
 
     customPrompt: str
+    # Optional so pages opened before an update keep working
+    history: list[PastExchange] = []
 
 
 class PostCheckAnswersModel(BaseModel):

@@ -88,6 +88,9 @@ async def count_interactions(request: Request, call_next):
         and request.method != "OPTIONS"
     ):
         stats.record("total_interactions")
+    # The app never sends this type, and one large body of it can use gigabytes of memory
+    if "x-www-form-urlencoded" in request.headers.get("content-type", "").lower():
+        return JSONResponse(status_code=415, content={"message": "Unsupported content type"})
     return await call_next(request)
 
 
@@ -101,6 +104,7 @@ async def post_custom_prompt(prompt: classes.PostCustomPromptModel, request: Req
         funcs.custom_prompt,
         prompt.customPrompt,
         db.get_current_notes_by_token(request.headers.get("token")),
+        [(past.question, past.answer) for past in prompt.history],
     )
 
 
