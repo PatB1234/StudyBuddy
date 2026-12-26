@@ -26,9 +26,9 @@ STOP_FILE = os.path.join(HERE, "STOP")
 TIMEOUT = httpx.Timeout(240.0, connect=30.0)
 TLS = ssl.create_default_context()
 
-MARKER = re.compile(r"MARKER-(\d\d)-([A-Z]+)")
+MARKER = re.compile(r"MARKER-(\d{2,})-([A-Z]+)")
 AI_ERROR = re.compile(r"^\W*\d{3} [A-Z_]+|RESOURCE_EXHAUSTED|PERMISSION_DENIED|NOT_FOUND|UNAVAILABLE|DEADLINE_EXCEEDED|Error generating|"
-                      r"Unable to generate|Model returned an empty|Model blocked|AI service")
+                      r"Unable to generate|Model returned an empty|Model blocked|AI service|AI is busy|AI could not use")
 TOPIC = ("photosynth", "chlorophyll", "glucose", "oxygen", "chloroplast")
 PHOTO_MIX = (["english JPG"] * 10 + ["english PNG"] * 4 + ["2-page scan PDF"] * 6 + ["hindi JPG"] * 4 + ["arabic JPG"] * 4 + ["blank JPG"] * 2)
 
@@ -68,7 +68,8 @@ class Student:
             status = r.status_code
             body = r.json() if "json" in r.headers.get("content-type", "") else r.text
             for num, word in MARKER.findall(r.text):
-                if int(num) != self.n:
+                # A misread digit in a photo no longer matches its word, so it isn't a leak
+                if int(num) != self.n and mf.marker(int(num)) == f"MARKER-{num}-{word}":
                     self.run.leaks.append({"student": self.n, "saw": f"MARKER-{num}-{word}", "step": step})
                     self.run.log(f"!!! LEAK: student {self.n} saw MARKER-{num}-{word} in {step}")
             ok = status == 200 and (check is None or bool(check(body)))
@@ -128,10 +129,14 @@ class Student:
 
     async def ai(self, step, method, path, check, **kw):
         """An AI request with the app's own 2-second status polling beside it."""
+        t0 = time.time()
+
         async def poll():
             while True:
                 await asyncio.sleep(2)
-                await self.req("AI status poll", "GET", "/ai_status", lambda b: "retrying" in b, group="light")
+                ok, b = await self.req("AI status poll", "GET", "/ai_status", lambda b: "retrying" in b, group="light")
+                if ok and b["retrying"]:
+                    self.run.retrying.add((self.n, step, round(t0)))
         polling = asyncio.create_task(poll())
         try:
             return await self.req(step, method, path, check, group="ai", **kw)
@@ -223,7 +228,7 @@ class Run:
         self.label = label
         os.makedirs(RESULTS, exist_ok=True)
         self.rows, self.leaks, self.probe, self.files, self.notes = [], [], [], {}, []
-        self.reason = None
+        self.reason, self.retrying = None, set()
         self.watch_failures = False
         self.live = os.path.join(RESULTS, "live.log")
         self.students = [Student(self, i) for i in range(1, n + 1)]
