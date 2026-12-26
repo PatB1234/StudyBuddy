@@ -75,7 +75,6 @@ export class CustomPromptComponent implements OnInit, AfterViewInit {
         'Explain this simply',
         'List the key definitions',
         "What's likely to come up in an exam?",
-        'Make me a mind map',
         'Test me on this with three questions'
     ];
 
