@@ -93,7 +93,7 @@ as normal, anything else returns 401.
 
 ## Generation and caching
 
-The model is `gemini-3.5-flash` at temperature 0.3, top-p 0.95, top-k 64, with a 32,768 token output
+The model is `gemini-3.5-flash-lite` at temperature 0.3, top-p 0.95, top-k 64, with a 32,768 token output
 limit. `USE_VERTEX_AI` in `funcs.py` controls whether calls go through Vertex AI with a service account
 or through the Gemini API with a plain key.
 
@@ -260,8 +260,8 @@ Then serve the app from inside `study-buddy/`:
 ng serve
 ```
 
-Open `http://localhost:4200`. Note that `npm start` passes `--proxy-config proxy.conf.json`, which is
-not checked in, so use `ng serve` directly unless you create one.
+Open `http://localhost:4200`. Use `ng serve` rather than `npm start`, which looks for `proxy.conf.json`
+in `study-buddy/` when the file is in `study-buddy/src/`. `ng serve` finds it through `angular.json`.
 
 `http://localhost:4200` is already in the backend's CORS allowlist in `main.py`. If you serve the
 frontend from a different port, add it there too.
@@ -295,7 +295,8 @@ to pick one.
 | POST | `/add_notes` | multipart: `file`, `section_name`, `handwritten` (`0` or `1`) | `{message}`, either success or the reason it was rejected |
 | POST | `/get_all_user_notes_tree` | | `[{name: section, children: [{name: note}]}]` |
 | POST | `/change_current_notes` | `{newNoteName}` | Sets the active note |
-| POST | `/get_currently_selected_note` | | The active note |
+| POST | `/get_currently_selected_note` | | The active note's name |
+| POST | `/get_currently_selected_note_id` | | The active note's file ID, or `-1` if none is selected |
 | POST | `/delete_note_by_name` | `{noteName}` | Removes the row, the file and any cached deck |
 
 ### Generation
@@ -304,6 +305,9 @@ to pick one.
 | --- | --- | --- | --- |
 | GET | `/get_flashcards` | | `[{Front, Back}]`, from `card_decks/` if cached |
 | GET | `/regenerate_flashcards` | | A fresh deck, replacing the cache |
+| GET | `/get_flashcard_progress` | | `{known}`, the fronts of the cards marked as known |
+| POST | `/set_flashcard_progress` | `{known}` | `{saved}`. Replaces the saved progress for the active note |
+| GET | `/ai_status` | | `{retrying}`, `true` while a model call for the active note is being retried |
 | GET | `/get_questions` | | One question from the bank of ten |
 | POST | `/check_question` | `{question, answer}` | The model's marking of that answer |
 | GET | `/summarise` | | Summary text |
@@ -322,13 +326,15 @@ working.
 
 ## Tests
 
-From the repository root:
+From inside `Backend/`, with the virtual environment active and Google credentials set up:
 
 ```bash
-pytest
+python -m pytest
 ```
 
-The current suite covers password hashing and verification in `Backend/tests/test_db.py`.
+Plain `pytest` fails with an import error, as it doesn't add `Backend/` to the import path. The suite
+covers password hashing and database access in `Backend/tests/test_db.py`, and the usage counters in
+`Backend/tests/test_stats.py`.
 
 ## Deployment
 

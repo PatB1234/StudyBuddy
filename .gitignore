@@ -29,3 +29,6 @@ Backend/progress/
 # OS / tooling artefacts
 .DS_Store
 .pytest_cache/
+
+# Claude Code instructions, kept local
+CLAUDE.md
