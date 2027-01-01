@@ -39,7 +39,12 @@ class Fake:
         part = types.SimpleNamespace(text=out)
         return types.SimpleNamespace(prompt_feedback=None, candidates=[types.SimpleNamespace(content=types.SimpleNamespace(parts=[part]))])
 
-    def generate_content(self, model, contents, config): return self.go("gen", contents)
+    def generate_content(self, model, contents, config):
+        # The reply shape says what was asked for, so rewording a prompt can't break these checks
+        shape = config.response_schema or {}
+        items = shape.get("items", {}).get("type")
+        kind = {"OBJECT": "deck", "STRING": "questions"}.get(items) or ("handwriting" if shape else "translate" if isinstance(contents, str) else "text")
+        return self.go(kind, [contents] if isinstance(contents, str) else contents)
     def count_tokens(self, model, contents): return self.go("count", contents)
 
 
@@ -98,7 +103,7 @@ async def main_checks():
 
     gate, started = threading.Event(), threading.Event()
     def slow_questions(k, p):
-        if "10 questions" in p: started.set(); gate.wait(10); return str([f"MARKER-A question {i}" for i in range(10)])
+        if k == "questions": started.set(); gate.wait(10); return str([f"MARKER-A question {i}" for i in range(10)])
         return DECK
     set_reply(slow_questions)
     x, ix = await student("x@t.test"); y = await signup("y@t.test")
@@ -106,7 +111,7 @@ async def main_checks():
     while not started.is_set(): await asyncio.sleep(0.01)
     await post(x, "/delete_note_by_name", json={"noteName": "", "fileID": ix}); await upload(y); iy = await newest(y)
     gate.set(); await task
-    await post(y, "/change_current_notes", json={"newNoteName": "", "fileID": iy}); set_reply(lambda k, p: "['MARKER-Y question']" if "10 questions" in p else DECK)
+    await post(y, "/change_current_notes", json={"newNoteName": "", "fileID": iy}); set_reply(lambda k, p: "['MARKER-Y question']" if k == "questions" else DECK)
     q = (await get(y, "/get_questions")).json()
     record("MARKER-A" not in q, "a deleted note's questions never reach another student", f"note {ix} deleted by X, Y's new note got ID {iy}, Y was asked: {q}")
 
@@ -181,9 +186,21 @@ async def fix_checks():
     page = types.SimpleNamespace(error=types.SimpleNamespace(message=""), full_text_annotation=types.SimpleNamespace(text="\u0928\u092e\u0938\u094d\u0924\u0947"))
     funcs.visionClient.document_text_detection.return_value = page; tries = []
     def flaky(k, p):
-        if "Translate" in p or k == "gen" and len(p) < 5: tries.append(1); return err(503, "UNAVAILABLE") if len(tries) == 1 else "Hello"
+        if k == "translate": tries.append(1); return err(503, "UNAVAILABLE") if len(tries) == 1 else "Hello"
         return DECK
     set_reply(flaky); r = await send(d, b"img", "a.png"); record("Upload successful" in r.text and len(tries) == 2, "handwriting translation is retried", f"{len(tries)} tries: {r.text[:60]}")
+    page.full_text_annotation.text = "\u0627\u0644\u062a\u0645\u062b\u064a\u0644"; kinds = []
+    def arabic(k, p):
+        kinds.append(k); return '{"language": "Arabic", "english": "Plants make food"}' if k == "handwriting" else DECK
+    set_reply(arabic); r = await send(d, b"img", "a.png"); record("Upload successful" in r.text and "handwriting" in kinds, "Arabic handwriting is read by Gemini instead of Vision", r.text[:60])
+
+    # What reaches the AI for the two features where the student types freely
+    asked = []
+    def listen(k, p): asked.append(p); return "Fine"
+    set_reply(listen); await post(d, "/check_question", json={"question": "Why Q?", "answer": "Because A"})
+    record("Why Q?" in asked[-1] and "<answer>\nBecause A\n</answer>" in asked[-1], "marking keeps the student's answer apart from the instructions", asked[-1][-80:])
+    await post(d, "/custom_prompt", json={"customPrompt": "Second?", "history": [{"question": "First?", "answer": "One"}]})
+    record(asked[-1].startswith(funcs.ASK_PROMPT) and "First?" in asked[-1] and asked[-1].endswith("Second?"), "Ask your notes sends the rules, the history, then the question", asked[-1][-80:])
     from google.api_core import exceptions as gx
     funcs.visionClient.document_text_detection.side_effect = gx.ServiceUnavailable("projects/some-project down")
     r = await send(d, b"img", "a.png"); record("AI service is unavailable" in r.text and "projects/" not in r.text, "Vision being down gives a friendly message", r.text[:110])
@@ -217,3 +234,4 @@ try:
 finally:
     shutil.rmtree(APP, ignore_errors=True)
 print(f"\n{sum(results)} passed, {len(results) - sum(results)} failed")
+sys.exit(0 if results and all(results) else 1)

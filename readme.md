@@ -117,13 +117,18 @@ exceptions, so a student sees why something failed instead of a 500.
 
 ## Usage stats
 
-Cumulative counters are kept in `Backend/db/stats.json`, which survives restarts and deploys. They
+Counters are kept in `Backend/db/stats.json`, which survives restarts and deploys. The overall totals
 only ever go up, so deleting a user or a note doesn't reduce them. Failed model calls aren't counted.
+
+The same counts are also stored for each day under `daily`, which gives the figures for today, the last
+7 days and the last 30 days. Both longer periods include today, and days start at midnight Bahrain time.
+Anything recorded before daily counts were added shows only in the overall totals.
 
 | Metric | What it counts |
 | --- | --- |
 | `users_signed_up` | Accounts created, through either the signup form or auto-signup at login |
 | `users_current` | Accounts that exist right now, read live from `STUDENTS` rather than stored |
+| `active_users` | Different students who used the app while logged in, for each period only. Stored as account IDs |
 | `questions_generated` | Questions the model produces, usually ten per batch. Serving one from the bank doesn't count again |
 | `questions_answered` | Answers successfully marked by the model |
 | `flashcards_made` | Cards in each newly generated deck, regenerations included. Reopening a cached deck doesn't count |
@@ -132,8 +137,9 @@ only ever go up, so deleting a user or a note doesn't reduce them. Failed model 
 | `custom_prompts_asked` | Custom prompts that got an answer |
 | `total_interactions` | Every `/api/` request apart from `/cloud_check`, `/stats` and CORS preflights. One page load can make several |
 
-To read them, run `python stats.py` from inside `Backend/`, or call `GET /api/stats` with a `stats-key`
-header matching `STATS_KEY` in `Backend/.env`. The endpoint returns 401 until `STATS_KEY` is set.
+To read them, run `python stats.py` from inside `Backend/`, which prints a table with a column for each
+period. Or call `GET /api/stats` with a `stats-key` header matching `STATS_KEY` in `Backend/.env`, which
+returns the overall totals with the recent ones under `periods`. It returns 401 until `STATS_KEY` is set.
 
 ## Project layout
 

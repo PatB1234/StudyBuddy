@@ -378,6 +378,7 @@ def validate_student(token):
 
             return False
 
+        stats.record_active(res["id"])
         # Returns details in the form of a list
         return [res["name"], res["email"], res["id"]]
 

@@ -229,6 +229,7 @@ class Run:
         os.makedirs(RESULTS, exist_ok=True)
         self.rows, self.leaks, self.probe, self.files, self.notes = [], [], [], {}, []
         self.reason, self.retrying = None, set()
+        self.script_errors = 0
         self.watch_failures = False
         self.live = os.path.join(RESULTS, "live.log")
         self.students = [Student(self, i) for i in range(1, n + 1)]
@@ -296,6 +297,7 @@ class Run:
                 self.check()
         for r in done.result():
             if isinstance(r, Exception):
+                self.script_errors += 1
                 self.log(f"    test script error: {type(r).__name__}: {r}")
         rows = [r for r in self.rows[start_row:] if r["step"] != "AI status poll"]
         main = [r for r in rows if r["step"] == name] or rows
@@ -355,7 +357,18 @@ class Run:
         with open(os.path.join(RESULTS, f"{self.id}.json"), "w") as f:
             json.dump({"rows": self.rows, "leaks": self.leaks, "probe": self.probe, "notes": self.notes}, f)
 
+    def problems(self):
+        """Everything that should fail the run, in words."""
+        failed = sum(not r["ok"] for r in self.rows)
+        stuck = sum(not s.deleted for s in self.students if s.token)
+        early = any(n.startswith("STOPPED EARLY") for n in self.notes)
+        found = [(failed, f"{failed} requests failed"), (self.leaks, f"{len(self.leaks)} leaks between students"), (early, "the run stopped early"),
+                 (self.script_errors, f"{self.script_errors} test script errors"), (stuck, f"{stuck} accounts not deleted"),
+                 (not self.rows, "nothing was tested")]
+        return [text for bad, text in found if bad]
+
     async def go(self, scenario):
+        """Runs the scenario, cleans up and reports. True if nothing went wrong."""
         open(self.live, "w").close()
         self.log(f"run {self.id}: {len(self.students)} students on {SITE}")
         watcher = asyncio.create_task(self.watch())
@@ -372,6 +385,9 @@ class Run:
                 self.report()
                 for s in self.students:
                     await s.client.aclose()
+        problems = self.problems()
+        print(f"requests: {len(self.rows)} made, {'FAILED: ' + ', '.join(problems) if problems else 'no failures'}")
+        return not problems
 
 
 # ---- scenarios ----
@@ -443,6 +459,7 @@ async def classroom(run, minutes=float(os.getenv("MINUTES", "30"))):
             run.check()
     for t in tasks:
         if t.exception():
+            run.script_errors += 1
             run.log(f"    test script error: {t.exception()!r}")
 
 
@@ -479,4 +496,5 @@ if __name__ == "__main__":
     size = {"warmup": 3, "burst": 30, "classroom": 30, "headroom": 60}[which]
     if os.path.exists(STOP_FILE):
         os.remove(STOP_FILE)
-    asyncio.run(Run(which, int(os.getenv("USERS", size))).go({"warmup": warmup, "burst": burst, "classroom": classroom, "headroom": headroom}[which]))
+    scenario = {"warmup": warmup, "burst": burst, "classroom": classroom, "headroom": headroom}[which]
+    sys.exit(0 if asyncio.run(Run(which, int(os.getenv("USERS", size))).go(scenario)) else 1)

@@ -1,4 +1,4 @@
-"""Awkward situations on the live site, using throwaway accounts that delete themselves.
+"""Awkward situations, using throwaway accounts that delete themselves. Set SITE to test somewhere other than the live site.
 
 Usage: python edge_cases.py
 Leaves out anything that could affect real students: reusing note IDs, very large files and stopping the server.
@@ -48,7 +48,7 @@ async def accounts(s, _):
     for label, body in (("missing fields", {}), ("null email", {**creds, "email": None}), ("number as password", {**creds, "password": 5})):
         res = await raw(s, "POST", "/check_student_login", json=body)
         record(res[0] == 422, f"login with {label} gives a clean 4xx", res)
-    res = await raw(s, "POST", "/check_student_login", content=b"{not json", headers=None) if False else await raw(s, "POST", "/check_student_login", content=b"{not json")
+    res = await raw(s, "POST", "/check_student_login", content=b"{not json")
     record(400 <= res[0] < 500, "malformed JSON gives a 4xx", res)
     res = await raw(s, "POST", "/check_student_login", json={**creds, "password": "a\x00b"})
     record(res[0] < 500, "password with a NUL byte doesn't crash", res)
@@ -194,5 +194,5 @@ async def scenario(run):
 
 
 if __name__ == "__main__":
-    asyncio.run(r.Run("edge", len(GROUPS) * 2).go(scenario))
-    sys.exit(0)
+    clean = asyncio.run(r.Run("edge", len(GROUPS) * 2).go(scenario))
+    sys.exit(0 if clean and results and all(ok for ok, _, _ in results) else 1)
