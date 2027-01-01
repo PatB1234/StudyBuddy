@@ -2,6 +2,7 @@
 # Tests the whole app before you ship a change. See loadtest/README.md
 #   ./test.sh        this Mac's code, with a fake Gemini. Never touches the live site
 #   ./test.sh live   the real site after a deploy, with a few real Gemini calls
+#   ./test.sh load   the real site with 80 users at once. About 25 minutes and up to 1,300 Gemini calls
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -19,4 +20,8 @@ if [ ! -d loadtest/.browsers ]; then
     PLAYWRIGHT_BROWSERS_PATH="$PWD/loadtest/.browsers" loadtest/.venv/bin/playwright install chromium webkit firefox
 fi
 
+if [ "${1:-}" = load ]; then
+    shift
+    exec loadtest/.venv/bin/python loadtest/load.py "$@"
+fi
 exec loadtest/.venv/bin/python loadtest/check.py "$@"

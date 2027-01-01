@@ -2,6 +2,7 @@
 
 ./test.sh        this Mac's code, uncommitted changes included, with a fake Gemini
 ./test.sh live   the real site: 3 throwaway accounts and a few real Gemini calls
+./test.sh load   everything under load, in load.py
 """
 import glob
 import gzip
@@ -84,13 +85,15 @@ class Job:
         return ok
 
 
-def finish_all(jobs):
-    """Report each job as it finishes. True if they all passed."""
+def finish_all(jobs, tick=None):
+    """Report each job as it finishes. True if they all passed. tick is called while waiting."""
     good, waiting = True, list(jobs)
     while waiting:
         for job in [j for j in waiting if j.done()]:
             waiting.remove(job)
             good = job.finish() and good
+        if tick and waiting:
+            tick()
         time.sleep(0.2)
     return good
 
@@ -247,18 +250,23 @@ def live():
         job.stop()
 
 
+def close(good, began):
+    """The last line of every command, and its exit code."""
+    failed = [name for ok, name in results if not ok]
+    took = f"{int((time.time() - began) // 60)}m {int((time.time() - began) % 60)}s"
+    print(f"\n{'PASS' if good else 'FAIL'} in {took}" + (f": {', '.join(failed)}" if failed else ""))
+    sys.exit(0 if good else 1)
+
+
 if __name__ == "__main__":
     # A closed terminal should tidy up like Ctrl+C does
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
     if sys.argv[1:] not in ([], ["live"]):
-        sys.exit("Usage: ./test.sh or ./test.sh live")
+        sys.exit("Usage: ./test.sh, ./test.sh live or ./test.sh load")
     os.makedirs(LOGS, exist_ok=True)
     began = time.time()
     try:
         good = live() if sys.argv[1:] else local()
     except KeyboardInterrupt:
         sys.exit("\nStopped. Everything it started has been closed.")
-    failed = [name for ok, name in results if not ok]
-    took = f"{int((time.time() - began) // 60)}m {int((time.time() - began) % 60)}s"
-    print(f"\n{'PASS' if good else 'FAIL'} in {took}" + (f": {', '.join(failed)}" if failed else ""))
-    sys.exit(0 if good else 1)
+    close(good, began)

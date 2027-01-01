@@ -443,7 +443,11 @@ def _read_cached_deck(note_id):
 
 def _generate_deck(note_id):
     """Ask the model for a fresh deck and cache it, replacing any existing one."""
-    uploaded_notes = upload_notes(note_id)
+    try:
+        uploaded_notes = upload_notes(note_id)
+    # The note can be deleted while this request waits its turn
+    except FileNotFoundError:
+        return _failed_deck("These notes have been deleted. Please choose another note.")
     stamp = _notes_stamp(note_id)
     try:
         cards = generate(

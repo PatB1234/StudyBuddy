@@ -101,6 +101,15 @@ async def main_checks():
     good = sum("fine summary" in r.text for r in await asyncio.gather(*(get(t, "/summarise") for t in many)))
     record(good == 30, "30 students rate-limited together for 4 seconds", f"{good}/30 got their summary, {len(stamps)} calls in all, finished in {time.time() - start:.1f}s")
 
+    async def retrying(): return (await get(a, "/ai_status")).json()["retrying"]
+    tries = []
+    def once_busy(k, p): tries.append(1); return err(503, "UNAVAILABLE") if len(tries) == 1 else "A fine summary of photosynthesis"
+    set_reply(once_busy); told = [await retrying()]; task = asyncio.create_task(get(a, "/summarise"))
+    while not tries: await asyncio.sleep(0.01)
+    # The wait before the second try is at least 1.5s, so this lands inside it
+    await asyncio.sleep(0.5); told.append(await retrying()); r = await task; told.append(await retrying())
+    record(told == [False, True, False] and "fine summary" in r.text, "the page is told while Gemini is being retried", f"before, during, after: {told}")
+
     gate, started = threading.Event(), threading.Event()
     def slow_questions(k, p):
         if k == "questions": started.set(); gate.wait(10); return str([f"MARKER-A question {i}" for i in range(10)])
@@ -128,6 +137,15 @@ async def main_checks():
     set_reply(lambda k, p: DECK); n = Fake.calls
     await asyncio.gather(*(get(a, "/regenerate_flashcards") for _ in range(5)))
     record(Fake.calls - n == 1, "5 rapid 'new deck' clicks share one AI call", f"{Fake.calls - n} calls")
+
+    gone, ig = await student("newdeck@t.test"); gate, started = threading.Event(), threading.Event()
+    def slow_deck(k, p): started.set(); gate.wait(10); return DECK
+    set_reply(slow_deck); first = asyncio.create_task(get(gone, "/regenerate_flashcards"))
+    while not started.is_set(): await asyncio.sleep(0.01)
+    # The second request queues behind the first, so it only looks for the notes once they're gone
+    second = asyncio.create_task(get(gone, "/regenerate_flashcards")); await asyncio.sleep(0.3)
+    await post(gone, "/delete_note_by_name", json={"noteName": "", "fileID": ig}); gate.set(); await first; r = await second
+    record(r.status_code == 200 and "deleted" in r.text, "a new deck for a note deleted meanwhile gives a message", f"HTTP {r.status_code} {r.text[:110]}"); set_reply(lambda k, p: DECK)
     async def su(): return (await post(None, "/check_student_login", json={"name": "n", "email": "same@t.test", "password": "p"})).json()["created"]
     made = sum(await asyncio.gather(*(su() for _ in range(30))))
     record(made == 1, "30 sign-ups with one email at once make one account", f"{made} created")

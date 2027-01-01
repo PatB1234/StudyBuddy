@@ -1,7 +1,8 @@
 """Six fronts attack the live site together. Each runs in its own terminal or agent and reports to dashboard.py.
 
-Usage: python swarm.py <crowd|files|ai|gui|attacker|chaos> <1|2a|2b|3a|3b|3c>
-       python swarm.py cleanup      delete test accounts left by a run that was cut off
+Usage: python swarm.py <crowd|files|ai|gui|attacker|chaos> <1|2a|2b|3a|3b|3c|full>
+       python swarm.py cleanup            delete test accounts left by a swarm run that was cut off
+       python swarm.py cleanup <since>    the same for every kind of run saved after that time, in epoch seconds
 All fronts of a phase wait for each other, then start together. Create a file called STOP here to end everything.
 """
 import asyncio
@@ -38,6 +39,8 @@ PHASES = {
     "4": (float(os.getenv("FINAL_MINUTES", "10")), (0, 0, 0, int(os.getenv("BROWSERS", "80")), 0, 0), (0, 0, 0, 9999, 0, 0)),
     # Files over 10 MB, run from big_files.py
     "big": (20, (0, 9, 0, 0, 0, 0), (0, 9999, 0, 0, 0, 0)),
+    # Every front at once with every feature, run by load.py
+    "full": (float(os.getenv("FULL_MINUTES", "12")), (40, 6, 6, 22, 2, 4), (320, 130, 100, 260, 12, 40)),
 }
 # Only here to stop a runaway script
 AI_BUDGET = 8000
@@ -66,7 +69,7 @@ class Swarm(r.Run):
         self.minutes, self.size, self.cap = minutes, sizes[i], caps[i]
         base = 10000 * (1 + list(PHASES).index(phase)) + 1000 * i
         self.students = [r.Student(self, base + k + 1) for k in range(self.size)]
-        self.end = 0
+        self.end, self.started = 0, False
         self.path = os.path.join(SWARM, f"status-{phase}-{front}.json")
         self.outcomes = {}
         self.watch_failures = True
@@ -83,7 +86,8 @@ class Swarm(r.Run):
         return sum(x["group"] == "ai" and x["step"] != "open flashcards" for x in self.rows) + sum(x["group"] == "upload" and x["ok"] for x in self.rows)
 
     def ai_ok(self):
-        others = sum(s["ai"] for s in statuses() if s["path"] != self.path)
+        # Only this phase, as old runs leave their status files behind
+        others = sum(s["ai"] for s in statuses() if s["path"] != self.path and s["phase"] == self.phase)
         return self.ai_used() < self.cap and others + self.ai_used() < AI_BUDGET
 
     def going(self):
@@ -168,7 +172,7 @@ class Swarm(r.Run):
                 self.log("preparing files")
                 await asyncio.to_thread(prepare, self)
             await self.wait_for_others()
-            self.state, self.end = "running", time.time() + self.minutes * 60
+            self.state, self.end, self.started = "running", time.time() + self.minutes * 60, True
             self.log(f"started with {self.size} students for {self.minutes} min")
             work = asyncio.create_task(scenario(self))
             # Anything still waiting this long after the end is stuck
@@ -235,12 +239,12 @@ async def crowd(run):
         await run.think(2, 10)
         if run.ai_ok():
             await s.upload_typed(random.choice((1, 1, 2, 5)))
-        plan = [s.summary, s.flashcards, s.mark_progress, s.ask_question, s.answer, s.ask_notes, s.export, s.new_deck]
+        plan = [s.summary, s.flashcards, s.mark_progress, s.ask_question, s.answer, s.ask_notes, s.export, s.change_password, s.new_deck]
         for act in plan:
             await run.think(3, 20)
             if not run.going() or s.note is None:
                 break
-            if act in (s.flashcards, s.mark_progress, s.export) or run.ai_ok():
+            if act in (s.flashcards, s.mark_progress, s.export, s.change_password) or run.ai_ok():
                 await act()
         while run.going():
             await run.think(3, 20)
@@ -365,7 +369,8 @@ async def files(run):
                     break
                 if FILES[label][2] is None or run.ai_ok():
                     await send(s, label)
-                await run.think(1, 6)
+                # Slower in the full test, so its AI allowance lasts through every kind of file
+                await run.think(*((10, 40) if run.phase == "full" else (1, 6)))
     await run.everyone(one)
 
 
@@ -401,7 +406,7 @@ async def gui(run):
     shots = os.path.join(SWARM, "screens")
     os.makedirs(shots, exist_ok=True)
 
-    final, shared = run.phase == "4", {}
+    final, shared = run.phase in ("4", "full"), {}
 
     async def browser_for(p, engine, k):
         # In the final test, ten students share one browser program, each with separate cookies like a private window
@@ -417,6 +422,13 @@ async def gui(run):
             await asyncio.sleep(k * 60 / run.size)
         browser = await browser_for(p, engine, k)
         ctx = await browser.new_context(viewport={"width": w, "height": h}, has_touch=w < 1000, accept_downloads=True)
+        if engine == "chromium":
+            await ctx.grant_permissions(["clipboard-read", "clipboard-write"], origin=r.SITE)
+        # Browsers on one Mac share a clipboard, so note what each page copies instead of reading it back
+        await ctx.add_init_script("""if (navigator.clipboard && navigator.clipboard.writeText) {
+            const real = navigator.clipboard.writeText.bind(navigator.clipboard);
+            navigator.clipboard.writeText = text => { window.__copied = text; return real(text); };
+        }""")
         page = await ctx.new_page()
         page.set_default_timeout(60000)
         if final:
@@ -518,12 +530,27 @@ async def gui(run):
                     break
                 await page.locator("#nextCard").click()
 
+        # The backend sends its error messages with a 200, so a filled-in page proves nothing by itself
+        def no_error(text, what):
+            assert not r.AI_ERROR.search(text.strip()), f"{what} is an error message: {text[:80]}"
+
         async def question():
             await visit("/question-answer")
             await expect(page.locator("#submitAnswer")).to_be_enabled(timeout=60000)
-            await page.locator("textarea").fill("Plants use light to make glucose.")
+            no_error(await page.locator(".question-text").inner_text(), "the question")
+            typed = "Plants use light to make glucose."
+            await page.locator("textarea").fill(typed)
             await page.locator("#submitAnswer").dblclick()
-            await expect(page.locator("#answerFeedback")).not_to_be_empty(timeout=60000)
+            # The fake Gemini repeats the answer it was sent. The real one starts with a verdict
+            await expect(page.locator("#answerFeedback")).to_contain_text(typed if r.LOCAL else r.VERDICT, timeout=60000)
+            no_error(await page.locator("#answerFeedback").inner_text(), "the feedback")
+
+        async def show_answer():
+            await visit("/question-answer")
+            await expect(page.locator("#showAnswer")).to_be_enabled(timeout=60000)
+            await page.locator("#showAnswer").click()
+            await expect(page.locator("#answerFeedback")).to_contain_text(re.compile(r"\w{4}"), timeout=60000)
+            no_error(await page.locator("#answerFeedback").inner_text(), "the answer")
 
         async def ask():
             await visit("/custom-prompt")
@@ -584,7 +611,15 @@ async def gui(run):
             await visit("/flashcards")
             await expect(page.locator("#exportQuizlet")).to_be_enabled(timeout=60000)
             await page.locator("#exportQuizlet").click()
-            await page.locator("mat-dialog-container").get_by_role("button", name="Got it").click()
+            dialog = page.locator("mat-dialog-container")
+            title = await dialog.locator("h2").inner_text()
+            copied = await page.evaluate("window.__copied")
+            assert copied and "," in copied and copied.strip().endswith(";"), f"the app copied: {str(copied)[:80]}"
+            if "Nothing was copied" in title:
+                assert engine != "chromium", "the app said nothing was copied"
+                seen = run.outcomes.setdefault("copy for Quizlet", {})
+                seen[f"{engine} refused the clipboard, and the app said so"] = seen.get(f"{engine} refused the clipboard, and the app said so", 0) + 1
+            await dialog.get_by_role("button", name="Got it").click()
 
         async def rename():
             await visit("/student-profile")
@@ -593,11 +628,24 @@ async def gui(run):
             await page.locator("#submitChanges").click()
             await expect(page.locator(".success-text")).to_be_visible()
 
+        async def change_password():
+            new = s.password + "x"
+            await visit("/student-profile")
+            await page.locator("input[formcontrolname=oldPassword]").fill(s.password)
+            await page.locator("input[formcontrolname=newPassword]").fill(new)
+            await page.locator("#submitChanges").click()
+            await expect(page.locator(".success-text")).to_be_visible()
+            s.password = new
+            run.save_accounts()
+
         async def dark_mode():
             await visit("/student-profile")
             await page.locator("#darkModeToggle button").click()
             await expect(page.locator("html")).to_have_class(re.compile("dark-mode"))
             await page.locator("#darkModeToggle button").click()
+            await page.locator("#dyslexiaToggle button").click()
+            await expect(page.locator("html")).to_have_class(re.compile("dyslexia-font"))
+            await page.locator("#dyslexiaToggle button").click()
 
         async def log_out_and_in(at=0.0):
             await visit("/home")
@@ -654,7 +702,8 @@ async def gui(run):
                 await step("switch notes", switch_notes)
             jobs = [("summary, double-clicked", summary, True), ("summary PDF", summary_pdf, True), ("flashcards", cards, False), ("mark a card known", know_a_card, False),
                     ("new deck, double-clicked", new_deck, True), ("download CSV", csv, False), ("copy for Quizlet", quizlet, False), ("question and answer", question, True),
-                    ("ask your notes", ask, True), ("rename account", rename, False), ("dark mode", dark_mode, False), ("back and forward", back_and_forward, False),
+                    ("show the answer", show_answer, True), ("ask your notes", ask, True), ("rename account", rename, False), ("change password", change_password, False),
+                    ("display settings", dark_mode, False), ("back and forward", back_and_forward, False),
                     ("refresh 5 times fast", refresh_hard, False), ("second tab", second_tab, False), ("lose connection", offline, False), ("log out and in", log_out_and_in, False),
                     ("refresh during a summary", leave_during_summary, True)] + ([("open on slow Wi-Fi", slow_wifi, False)] if engine == "chromium" else [])
             while run.going():
@@ -672,6 +721,9 @@ async def gui(run):
                     await step("delete a note", delete_note)
                     await step("delete account", delete_account)
                     return
+                if run.phase == "full":
+                    # Quick browsers would otherwise spend the AI allowance of slow ones
+                    jobs = [j for j in jobs if not j[2]]
 
         async def back_and_forward():
             for path in ("/home", "/flashcards", "/summariser", "/student-profile"):
@@ -768,10 +820,10 @@ async def attacker(run):
     uid = json.loads(base64.urlsafe_b64decode(a.token.split(".")[1] + "=="))["details"]["id"]
     refused = lambda st, _: st in (400, 401, 403, 422, 431, 494)
 
-    async def hit(step, good, method, path, token=None, **kw):
+    async def hit(step, good, method, path, token=None, client=None, **kw):
         t0, st, body = time.time(), None, ""
         try:
-            x = await b.client.request(method, path if path.startswith("http") else r.API + path, headers={"token": token} if token else {}, **kw)
+            x = await (client or b.client).request(method, path if path.startswith("http") else r.API + path, headers={"token": token} if token else {}, **kw)
             st, body = x.status_code, x.text
             for num, word in r.MARKER.findall(body):
                 if int(num) != b.n and mf.marker(int(num)) == f"MARKER-{num}-{word}":
@@ -822,7 +874,9 @@ async def attacker(run):
     async def bad_requests():
         await hit("broken JSON", lambda st, _: 400 <= st < 500, "POST", "/check_student_login", content=b"{nope")
         await hit("wrong method", lambda st, _: 400 <= st < 500, "DELETE", "/summarise", b.token)
-        await hit("deeply nested JSON", lambda st, _: st < 500, "POST", "/custom_prompt", b.token, content=b'{"customPrompt":' + b"[" * 5000 + b"]" * 5000 + b"}")
+        # A crash drops the connection, which would fail whichever request came next on it
+        async with httpx.AsyncClient(timeout=r.TIMEOUT, verify=r.TLS) as once:
+            await hit("deeply nested JSON", lambda st, _: st < 500, "POST", "/custom_prompt", b.token, once, content=b'{"customPrompt":' + b"[" * 5000 + b"]" * 5000 + b"}")
         await hit("huge progress list", lambda st, _: 400 <= st < 500, "POST", "/set_flashcard_progress", b.token, json={"known": ["x" * 50] * 5000})
         await hit("path in the file name", lambda st, x: st < 500, "POST", "/add_notes", b.token, data={"section_name": "x", "handwritten": "0"}, files={"file": ("../../../../root/x.txt", b"x")})
 
@@ -842,11 +896,13 @@ async def attacker(run):
         run.row("attack: 15 password guesses at once", a, t0, all(c in (200, 429) for c in codes), codes, "attack")
         run.outcomes["password guessing"] = {f"slowed down or blocked after 15 guesses: {429 in codes}": 1}
 
-    if run.phase in ("1", "2a"):
+    if run.phase in ("1", "2a", "full"):
         # Every weak secret once; a match would let anyone log in as anyone
         head, body, sig = a.token.split(".")
         weak = [w for w in WEAK if b64(hmac.new(w.encode(), f"{head}.{body}".encode(), hashlib.sha256).digest()) == sig]
         run.row("attack: login secret is not a common word", a, time.time(), not weak, f"the secret is a common word", "attack")
+    # Aims at the real server whatever SITE says, so not part of "full"
+    if run.phase in ("1", "2a"):
         try:
             async with httpx.AsyncClient(timeout=8) as c:
                 x = await c.get("http://172.236.9.40:8000/docs")
@@ -974,14 +1030,20 @@ async def chaos(run):
             run.notes.append(f"TEST SCRIPT ERROR student {s.n}: {out!r}")
 
 
-async def cleanup():
-    """Logs in with each saved test password and deletes that account. Only touches loadtest+swarm accounts."""
+async def cleanup(since=None):
+    """Logs in with each saved test password and deletes that account. True if none are left.
+
+    Only touches loadtest+swarm accounts, or with a time, every loadtest+ account saved since then.
+    """
+    pattern, prefix = ("accounts-swarm*.json", "loadtest+swarm") if since is None else ("accounts-*.json", "loadtest+")
     done = left = 0
-    for path in glob.glob(os.path.join(r.RESULTS, "accounts-swarm*.json")):
+    for path in glob.glob(os.path.join(r.RESULTS, pattern)):
+        if since is not None and os.path.getmtime(path) < since:
+            continue
         with open(path) as f:
             accounts = json.load(f)
         for acc in accounts:
-            if acc["deleted"] or not acc["email"].startswith("loadtest+swarm"):
+            if acc["deleted"] or not acc["email"].startswith(prefix):
                 continue
             holder = type("Quiet", (), {"id": "cleanup", "rows": [], "leaks": [], "log": lambda *_: None, "save_accounts": lambda *_: None})()
             s = r.Student(holder, 0)
@@ -998,14 +1060,17 @@ async def cleanup():
         with open(path, "w") as f:
             json.dump(accounts, f)
     print(f"cleaned up {done} accounts, {left} could not be deleted")
+    return not left
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["cleanup"]:
-        asyncio.run(cleanup())
+    if sys.argv[1:2] == ["cleanup"]:
+        sys.exit(0 if asyncio.run(cleanup(*map(float, sys.argv[2:3]))) else 1)
     else:
         front, phase = sys.argv[1:3]
         run = Swarm(front, phase)
         if not run.size:
             sys.exit(f"{front} has no part in phase {phase}")
         asyncio.run(run.lead(globals()[front], make_all_files if front == "files" else None))
+        if not run.started:
+            sys.exit(1)

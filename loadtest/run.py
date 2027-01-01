@@ -5,6 +5,7 @@ Creates its own accounts, deletes them at the end, and stops itself if the site 
 Create a file called STOP in this folder to end a run early.
 """
 import asyncio
+import itertools
 import json
 import os
 import random
@@ -20,6 +21,7 @@ import make_files as mf
 
 SITE = os.getenv("SITE", "https://studdybuddy.pratyushbindal.com")
 API = SITE + "/api"
+LOCAL = "localhost" in SITE
 HERE = os.path.dirname(os.path.abspath(__file__))
 RESULTS = os.path.join(HERE, "results")
 STOP_FILE = os.path.join(HERE, "STOP")
@@ -29,6 +31,8 @@ TLS = ssl.create_default_context()
 MARKER = re.compile(r"MARKER-(\d{2,})-([A-Z]+)")
 AI_ERROR = re.compile(r"^\W*\d{3} [A-Z_]+|RESOURCE_EXHAUSTED|PERMISSION_DENIED|NOT_FOUND|UNAVAILABLE|DEADLINE_EXCEEDED|Error generating|"
                       r"Unable to generate|Model returned an empty|Model blocked|AI service|AI is busy|AI could not use")
+# The marking prompt asks for one of these first
+VERDICT = re.compile("Correct|Partly correct|Not quite")
 TOPIC = ("photosynth", "chlorophyll", "glucose", "oxygen", "chloroplast")
 PHOTO_MIX = (["english JPG"] * 10 + ["english PNG"] * 4 + ["2-page scan PDF"] * 6 + ["hindi JPG"] * 4 + ["arabic JPG"] * 4 + ["blank JPG"] * 2)
 
@@ -168,8 +172,11 @@ class Student:
         self.question = b if ok else self.question
 
     async def answer(self):
-        await self.ai("check answer", "POST", "/check_question", self.good_text,
-                      json={"question": self.question or "What is photosynthesis?", "answer": "Plants use light to make glucose and oxygen."})
+        typed = "Plants use light to make glucose and oxygen."
+        # The fake Gemini repeats the answer it was sent. The real one gives a verdict
+        marked = lambda b: self.good_text(b) and (typed in str(b) if LOCAL else VERDICT.search(str(b)))
+        await self.ai("check answer", "POST", "/check_question", marked,
+                      json={"question": self.question or "What is photosynthesis?", "answer": typed})
 
     async def ask_notes(self):
         # The reply must quote this student's own code, which proves whose notes were used
@@ -190,6 +197,18 @@ class Student:
     async def rename(self):
         await self.req("rename account", "POST", "/edit_user", lambda b: b == 1,
                        json={"newName": self.name + " R", "email": "", "oldPassword": self.password, "newPassword": ""})
+
+    async def change_password(self):
+        old, new = self.password, "Lt-" + secrets.token_urlsafe(12)
+        ok, _ = await self.req("change password", "POST", "/edit_user", lambda b: b == 1,
+                               json={"newName": "", "email": "", "oldPassword": old, "newPassword": new})
+        if not ok:
+            return
+        self.password = new
+        self.run.save_accounts()
+        for step, password, check in (("old password refused", old, lambda b: not b.get("token") and not b.get("created")),
+                                      ("log in with new password", new, lambda b: b.get("token") and b.get("created") is False)):
+            await self.req(step, "POST", "/check_student_login", check, json={"name": self.name, "email": self.email, "password": password})
 
     async def page_load(self, cold=True):
         """The front page and every script, the way a browser fetches them."""
@@ -279,7 +298,7 @@ class Run:
     async def together(self, name, action, who=None):
         """Every student does the same thing at the same instant."""
         self.check()
-        who = [s for s in (who or self.students) if s.token or name.startswith(("sign up", "page"))]
+        who = [s for s in (self.students if who is None else who) if s.token or name.startswith(("sign up", "page"))]
         gate, start_row = asyncio.Event(), len(self.rows)
 
         async def one(s):
@@ -374,6 +393,8 @@ class Run:
         watcher = asyncio.create_task(self.watch())
         try:
             await scenario(self)
+            # A stop during the last step would otherwise go unrecorded
+            self.check()
         except Stop as e:
             self.notes.append(f"STOPPED EARLY: {e}")
             self.log(self.notes[-1])
@@ -394,14 +415,19 @@ class Run:
 async def warmup(run):
     """Three students, every feature once: proves the AI works before 30 use it."""
     s = run.students
+    for x in s:
+        x.kind = "english JPG"
+        run.files[(x.n, x.kind)] = mf.photo("english", x.n)
     await asyncio.gather(*(x.req("connect", "GET", "/cloud_check") for x in s))
-    for name, act in STEPS[:-1]:
+    for name, act in STEPS:
         await run.together(name, act)
+    await run.together("upload photo/handwriting", Student.upload_photo)
+    await run.together("summary of handwriting", handwriting_summary, [x for x in s if x.hw_note is not None])
 
 
 async def burst(run):
     """Everybody clicks the same button in the same instant, one feature after another."""
-    for s, kind in zip(run.students, PHOTO_MIX):
+    for s, kind in zip(run.students, itertools.cycle(PHOTO_MIX)):
         s.kind = kind
         words, fmt = kind.split(" ")[0], kind.split(" ")[-1]
         run.files[(s.n, kind)] = mf.photo("english" if words == "2-page" else words, s.n, {"JPG": "JPEG"}.get(fmt, fmt))
@@ -489,6 +515,7 @@ STEPS = [
     ("upload typed PDF", Student.upload_typed), ("open flashcards", Student.flashcards), ("new flashcard deck", Student.new_deck),
     ("summary", Student.summary), ("get question", Student.ask_question), ("check answer", Student.answer), ("ask your notes", Student.ask_notes),
     ("save card progress", Student.mark_progress), ("export CSV", Student.export), ("rename account", Student.rename),
+    ("change password", Student.change_password),
 ]
 
 if __name__ == "__main__":

@@ -24,6 +24,38 @@ It can't tell you whether Gemini's answers are any good, or how fast the real se
 
     ./test.sh live
 
+## Every feature under load
+
+    ./test.sh load
+
+This tests the live site with up to 80 users at once. It takes about 25 minutes, makes up to about 1,300 real Gemini calls, and asks before it starts (`--yes` skips the question).
+Run it when no students are on, and not in the 24 hours before a demo.
+
+| Stage | What runs |
+|---|---|
+| Local check | Everything in `./test.sh`. If it fails, the live site isn't touched |
+| Every feature once | 3 students, the edge cases and 5 real browsers, side by side. If the 3 students fail, it stops here |
+| Class of 40 | Everyone clicks each feature at the same instant |
+| Mixed load | 80 users for 12 minutes (`FULL_MINUTES=5` shortens it): lessons, awkward files, heavy AI use, real browsers, attacks, and things happening in the wrong order |
+| Final checks | Stats add up, and no test accounts are left |
+
+To pass, every step in "Every feature once" has to work. The class and each part of the mixed load need:
+
+- at least 99% of steps to work
+- no server errors, and no requests that time out or never finish
+- no student seeing another student's notes
+
+Response times are reported but never fail the run. The "deeply nested JSON" attack has returned a server error since December, so it is listed as a known failure and not counted.
+
+**Stats.** With `STATS_KEY` set in your terminal to the value the server uses, it also checks that the counters went up by what the class did, and that today's counts match the overall ones. Without it, this check is skipped.
+The test accounts count in the live stats. To undo that, copy `Backend/db/stats.json` on the server before you start and put it back afterwards. Any real use in between is then lost from the stats.
+
+**Stopping it.** Press Ctrl+C once and wait up to 3 minutes while the test accounts are deleted. Creating a file called `STOP` in this folder also works. It stops itself if the health check keeps failing or too many requests fail.
+
+The report, with times for every step, is saved as `results/load-<time>.txt`.
+
+It doesn't cover school Wi-Fi, real phones, real handwriting, a backend restart or Gemini being down on the live site. The problems listed in `CLAUDE.md` aren't checked either.
+
 ## Longer tests on the live site
 
 These run against the live site with throwaway accounts named `loadtest+<run>-<nn>@example.com`, which delete themselves at the end.
